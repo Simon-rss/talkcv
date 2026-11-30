@@ -49,17 +49,16 @@ import {
   type SectionId,
   type ThemeId,
 } from "../../lib/schema";
-import { SiteInsights } from "./site-insights";
+import { profileToDefaultResumePdfPlan } from "../../lib/pdf-resume-templates.mjs";
 import { StudioLoginDialog } from "../login/login-client";
 import { OnboardingTour } from "./onboarding-tour";
-import { AiRefinePanel } from "./ai-refine-panel";
-import { OutreachPanel } from "./outreach-panel";
-import { SharePoster } from "../share-poster";
 import { ContactLinks } from "../contact-links";
 import { SiteLinks } from "../public-navigation";
 import { PricingModal, requestCheckout, type CheckoutTier } from "./pricing-modal";
-import { PdfQrStamper } from "./pdf-qr-stamper";
-import { PdfResumeBuilder } from "./pdf-resume-builder";
+import { HostingDrawer } from "./hosting-drawer";
+import { PdfPreviewCanvas } from "./pdf-resume-builder";
+import { StudioChat } from "./studio-chat";
+import type { ChatChoice, StudioChatMessage, StudioPluginId } from "./studio-plugins";
 
 function buildPresetAvatarSvg(initials: string, c1: string, c2: string): string {
   const clean = (initials || "TC").slice(0, 2).replace(/[<>&"']/g, "");
@@ -1205,17 +1204,464 @@ ${jd.slice(0, 3000)}`;
 
   const previewStyleVars = designTokensToCssVars(generated.designTokens, theme) as React.CSSProperties;
 
+  // ===== Studio v2: Single Chat + On-Demand Plugins + Independent Hosting Drawer =====
+  const [selectedPresetId, setSelectedPresetId] = useState("");
+  const [activeTab, setActiveTab] = useState<"web" | "pdf">("web");
+  const [hostingOpen, setHostingOpen] = useState(false);
+  const [activePlugin, setActivePlugin] = useState<StudioPluginId | null>(null);
+  const [scrubContacts, setScrubContacts] = useState(true);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [undoStack, setUndoStack] = useState<PortfolioProfile[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pdfIframeRef = useRef<HTMLIFrameElement>(null);
+
+  const [pdfPlan, setPdfPlan] = useState(() => profileToDefaultResumePdfPlan(defaultProfile, initialLang));
+  const [pdfAutoFit, setPdfAutoFit] = useState(true);
+  const [pdfRenderedPages, setPdfRenderedPages] = useState(1);
+  const [pdfTargetRole, setPdfTargetRole] = useState("");
+  const [pdfTargetJd, setPdfTargetJd] = useState("");
+  const [pdfAiBusy, setPdfAiBusy] = useState(false);
+  const [pdfAiErr, setPdfAiErr] = useState<string | null>(null);
+  const [pdfRenderBusy, setPdfRenderBusy] = useState(false);
+  const [pdfRenderErr, setPdfRenderErr] = useState<string | null>(null);
+
+  const [chatMessages, setChatMessages] = useState<StudioChatMessage[]>(() => [
+    {
+      id: "welcome",
+      role: "assistant",
+      text:
+        initialLang === "zh"
+          ? "你好！拖入你的简历（PDF / Word / 截图）或直接告诉我你想怎么改。所有进阶功能（皮肤、A4 PDF、按 JD 定制、求职文案）都在下方按需插件里，点哪个加载哪个。"
+          : "Hi! Drop your résumé (PDF / Word / screenshot) or tell me what to build. Pick any plugin below whenever you need skins, A4 PDF, JD tailoring, or outreach drafts.",
+      choices: [
+        { id: "c-upload", label: initialLang === "zh" ? "📎 上传我的简历" : "📎 Upload Résumé", primary: true, action: "upload" },
+        { id: "c-sample", label: initialLang === "zh" ? "⚡ 用示例体验" : "⚡ Try with Sample", action: "sample" },
+        { id: "c-pdf", label: initialLang === "zh" ? "📄 直接排 A4 PDF" : "📄 Open A4 PDF", action: "open-plugin", payload: "pdf" },
+      ],
+    },
+  ]);
+
+  const appendMsg = (msg: Omit<StudioChatMessage, "id">) => {
+    setChatMessages((prev) => [...prev, { ...msg, id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}` }]);
+  };
+
+  useEffect(() => {
+    setPdfPlan((prev) =>
+      prev.aiNote
+        ? prev
+        : profileToDefaultResumePdfPlan(generated, lang, {
+            template: prev.template,
+            accentColor: prev.accentColor,
+            targetPages: prev.targetPages,
+            showQr: prev.showQr,
+          }),
+    );
+  }, [generated, lang]);
+
+  const prevUploadNoteRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (uploadNote && uploadNote !== prevUploadNoteRef.current) {
+      prevUploadNoteRef.current = uploadNote;
+      if (scrubContacts) {
+        setResumeText((prev) =>
+          prev
+            .replace(/(?:\+?86[- ]?)?1[3-9]\d{9}/g, "[已脱敏手机号]")
+            .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[已脱敏邮箱]"),
+        );
+      }
+      appendMsg({
+        role: "assistant",
+        text:
+          lang === "zh"
+            ? `✅ ${uploadNote}。你想用哪种视觉风格生成？点一下直接开跑：`
+            : `✅ ${uploadNote}. Which visual style would you like to generate with?`,
+        choices: [
+          { id: "gen-default", label: lang === "zh" ? "✨ 立即按默认生成" : "✨ Generate Now", primary: true, action: "generate" },
+          { id: "gen-navy", label: lang === "zh" ? "深海蓝科技风" : "Deep Navy", action: "apply-preset", payload: "cyber-navy" },
+          { id: "gen-swiss", label: lang === "zh" ? "瑞士极简风" : "Swiss Minimal", action: "apply-preset", payload: "swiss-editorial" },
+          { id: "gen-apple", label: lang === "zh" ? "Apple 发布会风" : "Apple Keynote", action: "apply-preset", payload: "apple-keynote" },
+        ],
+      });
+    }
+  }, [uploadNote, lang, scrubContacts]);
+
+  const effectiveSlug =
+    (publishedUrl ? new URL(publishedUrl).pathname.split("/").pop() : undefined) ||
+    normalizeSlug(handle) ||
+    undefined;
+
+  const applyStylePresetById = (presetId: string) => {
+    const preset = STYLE_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setSelectedPresetId(preset.id);
+    setStylePrompt(preset.prompt);
+    setTheme(preset.theme);
+    setUndoStack((prev) => [...prev.slice(-8), generated]);
+    setGenerated((prev) => ({
+      ...prev,
+      theme: preset.theme,
+      renderMode: "structured",
+      designTokens: { ...preset.designTokens },
+      layoutPlan: { ...prev.layoutPlan, ...preset.layoutPlan },
+    }));
+    setHasGenerated(true);
+    setActiveTab("web");
+  };
+
+  const runPdfAiReflow = async () => {
+    if (genMode !== "byok" && !user) {
+      setAuthModalOpen(true);
+      return;
+    }
+    if (genMode === "byok" && !genApiKey.trim()) {
+      setPdfAiErr(lang === "zh" ? "请先在左下角填写 BYOK API Key。" : "Enter your BYOK API key first.");
+      return;
+    }
+    setPdfAiBusy(true);
+    setPdfAiErr(null);
+    setActiveTab("pdf");
+    try {
+      const res = await fetch("/api/pdf-resume/ai-plan", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profile: generated,
+          lang,
+          targetPages: pdfPlan.targetPages,
+          template: pdfPlan.template,
+          accentColor: pdfPlan.accentColor,
+          showQr: pdfPlan.showQr,
+          targetRole: pdfTargetRole.trim(),
+          targetJd: pdfTargetJd.trim(),
+          providerMode: genMode,
+          hostedModelId: genModelId,
+          ...(genMode === "byok" ? { apiKey: genApiKey, baseUrl: genBaseUrl, model: genModel } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        plan?: typeof pdfPlan;
+        credits?: CreditBalance;
+        error?: string;
+      };
+      if (data.credits) updateCredits(user?.email, data.credits);
+      if (res.status === 401) {
+        setAuthModalOpen(true);
+        return;
+      }
+      if (res.status === 402 || res.status === 403) {
+        setPricingOpen(true);
+        throw new Error(data.error || "Insufficient credits.");
+      }
+      if (!res.ok || !data.plan) throw new Error(data.error || `HTTP ${res.status}`);
+      setPdfPlan(data.plan);
+      appendMsg({
+        role: "assistant",
+        text: data.plan.aiNote || (lang === "zh" ? "已完成 A4 PDF 智能重排！" : "A4 PDF reflow complete!"),
+        choices: [
+          { id: "dl-pdf", label: lang === "zh" ? "⬇ 一键下载高清 PDF" : "⬇ Download A4 PDF", primary: true, action: "pdf-download" },
+          { id: "pub-now", label: lang === "zh" ? "🚀 去发布个人站" : "🚀 Publish Site", action: "open-hosting" },
+        ],
+      });
+    } catch (err) {
+      setPdfAiErr(err instanceof Error ? err.message : "AI PDF reflow failed.");
+    } finally {
+      setPdfAiBusy(false);
+    }
+  };
+
+  const downloadPdfDirect = async () => {
+    setPdfRenderBusy(true);
+    setPdfRenderErr(null);
+    try {
+      const res = await fetch("/api/pdf-resume/render", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          plan: pdfPlan,
+          slug: effectiveSlug || "",
+          avatarUrl: generated.basics.avatar || "",
+        }),
+      });
+      if (res.status === 501) {
+        pdfIframeRef.current?.contentWindow?.print();
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const safeName = (pdfPlan.name || "TalkCV-Resume").replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, "-").slice(0, 40);
+      a.download = `${safeName || "TalkCV"}-Resume.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } catch (err) {
+      setPdfRenderErr(err instanceof Error ? err.message : "PDF download failed.");
+    } finally {
+      setPdfRenderBusy(false);
+    }
+  };
+
+  const cloneSiteVariant = () => {
+    if (!user) {
+      setAuthModalOpen(true);
+      return;
+    }
+    if (user.sites.length >= user.maxSites) {
+      setSiteActionError(
+        lang === "zh"
+          ? `当前套餐最多支持 ${user.maxSites} 个站点，请先升级套餐或删除旧站点后再克隆新版本。`
+          : `Your plan allows up to ${user.maxSites} sites. Upgrade or delete an old site before cloning.`,
+      );
+      setPricingOpen(true);
+      return;
+    }
+    const orig = normalizeSlug(handle || user.sites[0] || "my-site").replace(/-v\d+$/, "");
+    let ver = 2;
+    let candidate = `${orig}-v${ver}`;
+    while (user.sites.includes(candidate) && ver < 20) {
+      ver += 1;
+      candidate = `${orig}-v${ver}`;
+    }
+    setSiteActionError("");
+    setExternalMountOrigin(null);
+    setHandle(candidate);
+    setPublishedUrl(null);
+    setProtectedSite(false);
+    setSavedPasscodeSlug("");
+    setPasscode("");
+    setCloneNotice(
+      lang === "zh"
+        ? `已切换到新分身 /u/${candidate}（不覆盖 /u/${orig}），修改后点击「立即发布」即可上线。`
+        : `Cloned as /u/${candidate} (keeps /u/${orig} intact). Publish when ready.`,
+    );
+    setHostingOpen(true);
+  };
+
+  const handleChatChoice = (choice: ChatChoice) => {
+    if (choice.action === "upload") {
+      fileInputRef.current?.click();
+    } else if (choice.action === "sample") {
+      const sampleText =
+        lang === "zh"
+          ? "林知遥 · 高级产品经理（AI SaaS 方向）· 广州\n邮箱：lin.zhiyao@example.com\n\n核心成果：\n- 主导企业级 AI 工作流产品从 0→1 上线，半年签约 120+ 付费团队，次日留存提升 42%。\n- 重构免登录试玩转化漏斗与自助计费体系，试用转付费率提升 1.8 倍。\n\n工作经历：\n2023-2026 云启智能 · 高级产品经理：负责 AI 应用平台与商业化增长。\n2021-2023 星航科技 · 产品经理：负责 B 端协作工作台与数据看板。\n\n教育背景：华南理工大学 · 信息管理与信息系统 本科"
+          : "Elena Lin · Senior AI Product Manager · San Francisco\nEmail: elena@example.com\n\nHighlights:\n- Led 0→1 launch of enterprise AI workflow SaaS, signing 120+ paid teams and lifting day-1 retention by 42%.\n- Redesigned zero-login try-before-signup funnel, increasing trial-to-paid conversion by 1.8x.";
+      setResumeText(sampleText);
+      appendMsg({
+        role: "assistant",
+        text: lang === "zh" ? "已载入示例简历文本！点下面按钮立即生成你的交互站：" : "Loaded sample résumé! Click below to generate:",
+        choices: [
+          { id: "sample-gen", label: lang === "zh" ? "✨ 立即生成简历站" : "✨ Generate Site", primary: true, action: "generate" },
+          { id: "sample-pdf", label: lang === "zh" ? "📄 直接看 A4 PDF" : "📄 Preview A4 PDF", action: "open-plugin", payload: "pdf" },
+        ],
+      });
+    } else if (choice.action === "open-plugin" && choice.payload) {
+      const pid = choice.payload as StudioPluginId;
+      setActivePlugin(pid);
+      if (pid === "pdf") setActiveTab("pdf");
+    } else if (choice.action === "apply-preset" && choice.payload) {
+      applyStylePresetById(choice.payload);
+      appendMsg({
+        role: "assistant",
+        text:
+          lang === "zh"
+            ? `已切换视觉风格！${resumeText.trim().length >= 40 && !hasGenerated ? "需要我现在用上传的简历内容生成整站吗？" : "右侧已实时更新。"}`
+            : "Style applied! Live preview updated on the right.",
+        choices:
+          resumeText.trim().length >= 40 && !hasGenerated
+            ? [{ id: "gen-after-preset", label: lang === "zh" ? "✨ 立即生成整站" : "✨ Generate Now", primary: true, action: "generate" }]
+            : undefined,
+      });
+    } else if (choice.action === "generate") {
+      if (resumeText.trim().length < 40) {
+        appendMsg({
+          role: "assistant",
+          text: lang === "zh" ? "请先上传简历文件，或者直接把简历文字粘贴到输入框里。" : "Upload a résumé file or paste your résumé text first.",
+          choices: [{ id: "up-now", label: lang === "zh" ? "📎 上传简历" : "📎 Upload", primary: true, action: "upload" }],
+        });
+        return;
+      }
+      startDraftAction("generate");
+    } else if (choice.action === "generate-custom") {
+      void generateCustomWebPage(false);
+    } else if (choice.action === "open-hosting") {
+      setHostingOpen(true);
+    } else if (choice.action === "switch-tab" && (choice.payload === "web" || choice.payload === "pdf")) {
+      setActiveTab(choice.payload);
+    } else if (choice.action === "pdf-pages" && (choice.payload === "1" || choice.payload === "2")) {
+      const n = choice.payload === "2" ? 2 : 1;
+      setPdfPlan((prev) => ({ ...prev, targetPages: n, density: n === 1 ? "compact" : "balanced", fitScale: 1 }));
+      setActiveTab("pdf");
+    } else if (choice.action === "pdf-ai") {
+      void runPdfAiReflow();
+    } else if (choice.action === "pdf-download") {
+      void downloadPdfDirect();
+    } else if (choice.action === "undo-version" && undoStack.length > 0) {
+      const prev = undoStack[undoStack.length - 1];
+      setUndoStack((s) => s.slice(0, -1));
+      setGenerated(prev);
+      appendMsg({ role: "assistant", text: lang === "zh" ? "↩ 已撤销到上一版。" : "↩ Reverted to previous version." });
+    }
+  };
+
+  const handleChatSend = async (text: string) => {
+    appendMsg({ role: "user", text });
+
+    if (!hasGenerated && text.length >= 120) {
+      setResumeText(text.slice(0, 14000));
+      appendMsg({
+        role: "assistant",
+        text: lang === "zh" ? "收到你的简历内容，正在解析并生成交互简历站…" : "Got your résumé text — generating your interactive site…",
+      });
+      startDraftAction("generate");
+      return;
+    }
+
+    if (/(?:pdf|一页|1页|两页|2页|打印|导出简历)/i.test(text)) {
+      setActiveTab("pdf");
+      setActivePlugin("pdf");
+      appendMsg({
+        role: "assistant",
+        text:
+          lang === "zh"
+            ? "已为你打开右侧「📄 A4 PDF 简历」视图与排版插件。你想排成 1 页还是 2 页？也可以直接点「AI 智能重排」精炼 STAR 亮点："
+            : "Switched to the A4 PDF view and opened the PDF plugin. Choose 1 or 2 pages, or run AI Reflow:",
+        choices: [
+          { id: "p1", label: lang === "zh" ? "1 页精华" : "1 Page", action: "pdf-pages", payload: "1" },
+          { id: "p2", label: lang === "zh" ? "2 页完整" : "2 Pages", action: "pdf-pages", payload: "2" },
+          { id: "pai", label: lang === "zh" ? "✨ AI 智能重排" : "✨ AI Reflow", primary: true, action: "pdf-ai" },
+          { id: "pdl", label: lang === "zh" ? "⬇ 直接下载 PDF" : "⬇ Download PDF", action: "pdf-download" },
+        ],
+      });
+      return;
+    }
+
+    if (/(?:求职信|打招呼|自荐信|cover letter|boss)/i.test(text)) {
+      setActivePlugin("outreach");
+      appendMsg({
+        role: "assistant",
+        text: lang === "zh" ? "已为你加载「✉️ 求职文案」插件，粘贴目标 JD 即可一键生成 Boss / 邮件 / 内推文案。" : "Loaded the Outreach plugin below — paste a JD to draft your note.",
+      });
+      return;
+    }
+
+    if (genMode !== "byok" && !user) {
+      setAuthModalOpen(true);
+      appendMsg({
+        role: "assistant",
+        text: lang === "zh" ? "请先邮箱登录（送 30 体验点数）或在左下角切到自带 API Key，我就能帮你实时修改啦。" : "Sign in (30 free credits) or switch to BYOK below so I can refine your site.",
+      });
+      return;
+    }
+    const canAiEdit = Boolean(user?.isPro) || (genMode === "byok" && Boolean(genApiKey.trim()));
+    if (!canAiEdit) {
+      setPricingOpen(true);
+      appendMsg({
+        role: "assistant",
+        text: lang === "zh" ? "自然语言 AI 实时精修需要 Pro 体验/会员，或使用自带 API Key（0 点）。" : "AI Live Refine requires Pro / Pro trial or BYOK.",
+      });
+      return;
+    }
+
+    setChatBusy(true);
+    try {
+      const res = await fetch("/api/edit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profile: generated,
+          instruction: text,
+          theme,
+          lang,
+          hostedModelId: genModelId,
+          providerMode: genMode,
+          ...(genMode === "byok" && genApiKey ? { apiKey: genApiKey, baseUrl: genBaseUrl, model: genModel } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        summary?: string;
+        profile?: PortfolioProfile;
+        credits?: CreditBalance;
+        error?: string;
+      };
+      if (data.credits) updateCredits(user?.email, data.credits);
+      if (!res.ok || !data.profile) {
+        if (res.status === 402 || res.status === 403) setPricingOpen(true);
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setUndoStack((prev) => [...prev.slice(-8), generated]);
+      setGenerated(data.profile);
+      setHasGenerated(true);
+      setActiveTab("web");
+      appendMsg({
+        role: "assistant",
+        text: data.summary || (lang === "zh" ? "已按你的要求更新右侧预览。" : "Updated live preview."),
+        choices: [
+          { id: "undo-1", label: lang === "zh" ? "↩ 撤销这次修改" : "↩ Undo", action: "undo-version" },
+          { id: "pub-1", label: lang === "zh" ? "🚀 发布上线" : "🚀 Publish", action: "open-hosting" },
+        ],
+      });
+    } catch (err) {
+      appendMsg({
+        role: "assistant",
+        text: `⚠️ ${localizeApiError(err instanceof Error ? err.message : "AI refine failed.", lang)}`,
+      });
+    } finally {
+      setChatBusy(false);
+    }
+  };
+
   return (
-    <main className="af-create-page">
+    <main className="af-create-page af-v2-page">
       <PromoTopBanner lang={lang} />
-      <header className="af-header">
-        <Link className="af-brand" href="/">
-          <span className="af-brand-mark">TC</span>
-          <strong>TalkCV Studio</strong>
-        </Link>
+      <header className="af-header af-v2-header">
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <Link className="af-brand" href="/">
+            <span className="af-brand-mark">TC</span>
+            <strong>TalkCV Studio</strong>
+          </Link>
+          {user && user.sites.length > 0 && (
+            <select
+              className="af-v2-site-select"
+              value={selectedSite || ""}
+              onChange={(e) => {
+                if (e.target.value) void loadExistingSite(e.target.value);
+              }}
+              aria-label={lang === "zh" ? "切换已发布站点" : "Switch published site"}
+            >
+              {user.sites.map((s) => (
+                <option key={s} value={s}>/u/{s}</option>
+              ))}
+            </select>
+          )}
+        </div>
+
         <div className="af-header-controls">
-          <OnboardingTour key={user?.email ?? "guest"} email={user?.email} lang={lang}
-            blocked={authModalOpen || pricingOpen || redeemModalOpen || loading || publishing || Boolean(checkoutBusyTier)} />
+          <OnboardingTour
+            key={user?.email ?? "guest"}
+            email={user?.email}
+            lang={lang}
+            blocked={authModalOpen || pricingOpen || redeemModalOpen || hostingOpen || loading || publishing || Boolean(checkoutBusyTier)}
+          />
+          <button
+            type="button"
+            className="af-btn af-btn-primary af-v2-host-btn"
+            data-tour="publish"
+            onClick={() => setHostingOpen(true)}
+          >
+            <Globe size={14} />
+            <span>
+              {publishedUrl
+                ? lang === "zh" ? "发布与托管 · 已上线" : "Hosting · Live"
+                : lang === "zh" ? "发布与托管" : "Publish & Host"}
+            </span>
+          </button>
+
           {user ? (
             <>
               <div className="af-user-pill">
@@ -1226,38 +1672,15 @@ ${jd.slice(0, 3000)}`;
                     {user.isMax ? "MAX" : user.isTrial ? "PRO 体验" : "PRO"}
                   </em>
                 )}
-                <em>
-                  {balanceLabel}
-                </em>
+                <em>{balanceLabel}</em>
                 <button type="button" onClick={logout} title={lang === "zh" ? "退出登录" : "Sign out"}>
                   <LogOut size={12} />
                 </button>
               </div>
-              {user.isPro && !user.isTrial && user.hasBillingPortal && (
-                <button type="button" className="af-icon-pill" onClick={openBillingPortal} disabled={billingBusy}>
-                  <span>{lang === "zh" ? "管理订阅" : "Billing"}</span>
-                </button>
-              )}
               {!user.isMax && (
-                <button
-                  type="button"
-                  className="af-icon-pill af-login-pill"
-                  onClick={() => setPricingOpen(true)}
-                >
+                <button type="button" className="af-icon-pill af-login-pill" onClick={() => setPricingOpen(true)}>
                   <Sparkles size={13} />
-                  <span>
-                    {lang === "zh"
-                      ? user.isTrial
-                        ? "升级正式 Pro"
-                        : user.isPro
-                          ? "升级 Max"
-                          : "升级会员"
-                      : user.isTrial
-                        ? "Upgrade Pro"
-                        : user.isPro
-                          ? "Upgrade Max"
-                          : "Upgrade"}
-                  </span>
+                  <span>{lang === "zh" ? (user.isPro ? "升级 Max" : "升级会员") : "Upgrade"}</span>
                 </button>
               )}
               <button
@@ -1276,13 +1699,9 @@ ${jd.slice(0, 3000)}`;
           ) : (
             <button type="button" className="af-icon-pill af-login-pill" onClick={() => setAuthModalOpen(true)}>
               <LogIn size={13} />
-              <span>{lang === "zh" ? "邮箱登录（赠 30 点）" : "Sign in with Email"}</span>
+              <span>{lang === "zh" ? "邮箱登录（赠 30 点）" : "Sign in"}</span>
             </button>
           )}
-          <Link className="af-icon-pill" href="/">
-            <ArrowLeft size={13} />
-            <span>{lang === "zh" ? "示例站" : "Demo"}</span>
-          </Link>
           <button
             type="button"
             className="af-icon-pill"
@@ -1293,54 +1712,8 @@ ${jd.slice(0, 3000)}`;
         </div>
       </header>
 
-      {!user && pendingRefCode && (
-        <div className="af-shell af-mysites-bar" role="status">
-          <Sparkles size={14} />
-          <span>
-            {lang === "zh"
-              ? `🎁 好友邀请码为 ${pendingRefCode}。登录并发布首个个人站后，你立得 3 天 Pro 体验（+${REFERRAL_CREDITS.invitee} 点），好友同获 ${REFERRAL_CREDITS.inviter} 点及 7 天体验！`
-              : `🎁 Sign in with invite code ${pendingRefCode} and publish your first site to unlock a 3-day Pro trial (+${REFERRAL_CREDITS.invitee} credits) for you and ${REFERRAL_CREDITS.inviter} credits plus 7 days for your friend!`}
-          </span>
-          <button type="button" className="af-icon-pill af-login-pill" onClick={() => setAuthModalOpen(true)}>
-            {lang === "zh" ? "立即登录领取" : "Sign in to claim"}
-          </button>
-        </div>
-      )}
-
-      {user?.referral && (
-        <div id="studio-referral" className="af-shell af-mysites-bar">
-          <span className="af-mysites-label">
-            <Sparkles size={13} />{" "}
-            {lang === "zh"
-              ? `好友首次发布简历站后，你得 +${REFERRAL_CREDITS.inviter} 点及 7 天 Pro 体验，好友得 +${REFERRAL_CREDITS.invitee} 点及 3 天 Pro 体验（已邀 ${user.referral.invitedCount}/${user.referral.maxRewards} 人）`
-              : `Earn ${REFERRAL_CREDITS.inviter} credits and 7 days of Pro when a friend first publishes. They get ${REFERRAL_CREDITS.invitee} credits & 3 days of Pro (${user.referral.invitedCount}/${user.referral.maxRewards} invited)`}
-          </span>
-          <button
-            type="button"
-            className="af-icon-pill af-login-pill"
-            onClick={() => {
-              const link = `${window.location.origin}/create?ref=${user.referral!.code}`;
-              void navigator.clipboard?.writeText(link);
-              setCopiedRef(true);
-              window.setTimeout(() => setCopiedRef(false), 2000);
-            }}
-          >
-            {copiedRef ? <Check size={12} /> : <Copy size={12} />}
-            <span>
-              {copiedRef
-                ? lang === "zh"
-                  ? "已复制邀请链接"
-                  : "Invite link copied"
-                : lang === "zh"
-                  ? `复制专属邀请链接 (${user.referral.code})`
-                  : `Copy invite link (${user.referral.code})`}
-            </span>
-          </button>
-        </div>
-      )}
-
       {billingBanner && (
-        <div className="af-shell af-mysites-bar" role="status">
+        <div className="af-shell af-mysites-bar" role="status" style={{ marginTop: 8 }}>
           <Sparkles size={14} />
           <span>{billingBanner}</span>
           <button type="button" className="af-inline-link" onClick={() => setBillingBanner(null)}>
@@ -1349,772 +1722,167 @@ ${jd.slice(0, 3000)}`;
         </div>
       )}
 
-      {user && (
-        <section className="af-shell af-mysites-bar">
-          <span className="af-mysites-label">
-            <Globe size={13} /> {lang === "zh" ? "我的已发布站点" : "My published sites"}
-            <span>{lang === "zh" ? `剩余 ${Math.max(0, user.maxSites - user.sites.length)}/${user.maxSites} 个名额` : `${Math.max(0, user.maxSites - user.sites.length)}/${user.maxSites} slots available`}</span>
-          </span>
-          <div className="af-mysites-list">
-            {user.sites.map((slug) => (
-              <div className="af-site-entry" key={slug}>
-                <button type="button" className={`af-icon-pill ${publishedUrl?.endsWith(`/u/${slug}`) ? "af-site-active" : ""}`}
-                  disabled={loadingSiteSlug !== null} onClick={() => void loadExistingSite(slug)}>/u/{slug}</button>
-                <button
-                  type="button"
-                  className="af-site-delete"
-                  disabled={loadingSiteSlug !== null}
-                  title={lang === "zh" ? `下线并删除 /u/${slug}` : `Delete /u/${slug}`}
-                  aria-label={`${lang === "zh" ? "下线" : "Delete"} /u/${slug}`}
-                  onClick={() => void deleteSite(slug)}
-                >
-                  <X size={11} strokeWidth={2.5} />
-                </button>
-              </div>
-            ))}
-            {user.sites.length > 0 && (
-              <button
-                type="button"
-                className="af-icon-pill"
-                onClick={() => {
-                  if (user.sites.length >= user.maxSites) {
-                    setSiteActionError(
-                      lang === "zh"
-                        ? `当前套餐最多支持 ${user.maxSites} 个站点，请先升级套餐或删除旧站点后再克隆新版本。`
-                        : `Your plan allows up to ${user.maxSites} sites. Upgrade or delete an old site before cloning.`,
-                    );
-                    setPricingOpen(true);
-                    return;
-                  }
-                  const orig = normalizeSlug(handle || user.sites[0] || "my-site").replace(/-v\d+$/, "");
-                  let ver = 2;
-                  let candidate = `${orig}-v${ver}`;
-                  while (user.sites.includes(candidate) && ver < 20) {
-                    ver += 1;
-                    candidate = `${orig}-v${ver}`;
-                  }
-                  setSiteActionError("");
-                  setExternalMountOrigin(null);
-                  setHandle(candidate);
-                  setPublishedUrl(null);
-                  setProtectedSite(false);
-                  setSavedPasscodeSlug("");
-                  setPasscode("");
-                  setCloneNotice(
-                    lang === "zh"
-                      ? `正在创建新分身站点 /u/${candidate}，不会覆盖原链接 /u/${orig}。修改内容后点击发布即可上线。`
-                      : `Cloning as new variant /u/${candidate} without overwriting /u/${orig}. Edit and publish when ready.`,
-                  );
-                  window.requestAnimationFrame(() => handleInputRef.current?.focus());
-                }}
-              >
-                <Copy size={12} />
-                <span>{lang === "zh" ? "克隆为新岗位版本" : "Clone as new variant"}</span>
-              </button>
-            )}
-          </div>
-          {cloneNotice && <p role="status" style={{ margin: "6px 0 0", fontSize: 12.5, color: "#0071e3" }}>{cloneNotice}</p>}
-          {siteActionError && <p role="alert">{siteActionError}</p>}
-        </section>
+      {error && (
+        <div className="af-shell" style={{ marginTop: 8 }}>
+          <div className="af-ai-error">{error}</div>
+        </div>
       )}
 
-      {user && selectedSite && <SiteInsights key={`${user.email}:${selectedSite}:${currentPlan}`} slug={selectedSite}
-        lang={lang} onUpgrade={() => setPricingOpen(true)} />}
-
-      <div className="af-shell">
-        <PromoAnnouncementCard
+      <div className="af-v2-workspace">
+        <StudioChat
           lang={lang}
-          activeModelId={genModelId}
-          onPickAstra={() => {
-            setGenModelId("gpt-6.2-astra");
-            setChatHostedModelId("gpt-6.2-astra");
+          messages={chatMessages}
+          activePlugin={activePlugin}
+          onSelectPlugin={(pid) => {
+            setActivePlugin(pid);
+            if (pid === "pdf") setActiveTab("pdf");
           }}
+          onChoice={handleChatChoice}
+          onSendMessage={handleChatSend}
+          onUploadFile={(file) => void processResumeFile(file)}
+          uploadingFile={uploadingFile}
+          uploadedFileName={uploadNote || ""}
+          scrubContacts={scrubContacts}
+          onToggleScrub={setScrubContacts}
+          busy={loading || chatBusy}
+          hasGenerated={hasGenerated}
+          currentPlan={currentPlan}
+          genMode={genMode}
+          onChangeGenMode={setGenMode}
+          genModelId={genModelId}
+          onChangeGenModelId={setGenModelId}
+          genApiKey={genApiKey}
+          onChangeGenApiKey={setGenApiKey}
+          genBaseUrl={genBaseUrl}
+          onChangeGenBaseUrl={setGenBaseUrl}
+          genModel={genModel}
+          onChangeGenModel={setGenModel}
+          theme={theme}
+          onChangeTheme={setTheme}
+          selectedPresetId={selectedPresetId}
+          onApplyPreset={applyStylePresetById}
+          profile={generated}
+          onUpdateLayout={(patch) => {
+            setGenerated((prev) => ({ ...prev, layoutPlan: { ...prev.layoutPlan, ...patch } }));
+            setHasGenerated(true);
+            setActiveTab("web");
+          }}
+          customGenLoading={customGenLoading}
+          onGenerateCustomWeb={(promptHint) => {
+            if (promptHint?.trim()) setStylePrompt(promptHint.trim());
+            void generateCustomWebPage(false);
+          }}
+          onSwitchBackStructured={() => setGenerated((prev) => ({ ...prev, renderMode: "structured" }))}
+          jdText={jdTailorText}
+          onChangeJdText={setJdTailorText}
+          jdSuffix={jdTailorSuffix}
+          onChangeJdSuffix={setJdTailorSuffix}
+          jdLoading={jdTailorLoading}
+          jdError={jdTailorError}
+          jdNote={jdTailorNote}
+          onRunJdTailor={() => void tailorSiteForJd()}
+          pdfState={{
+            plan: pdfPlan,
+            autoFit: pdfAutoFit,
+            renderedPages: pdfRenderedPages,
+            targetRole: pdfTargetRole,
+            targetJd: pdfTargetJd,
+            aiBusy: pdfAiBusy,
+            aiErr: pdfAiErr,
+            pdfBusy: pdfRenderBusy,
+            pdfErr: pdfRenderErr,
+          }}
+          onUpdatePdfPlan={setPdfPlan}
+          onTogglePdfAutoFit={(v) => {
+            setPdfAutoFit(v);
+            setPdfPlan((prev) => ({ ...prev, fitScale: 1 }));
+          }}
+          onChangePdfRole={setPdfTargetRole}
+          onChangePdfJd={setPdfTargetJd}
+          onRunPdfAiReflow={() => void runPdfAiReflow()}
+          onResetPdfPlan={() =>
+            setPdfPlan(
+              profileToDefaultResumePdfPlan(generated, lang, {
+                template: pdfPlan.template,
+                accentColor: pdfPlan.accentColor,
+                targetPages: pdfPlan.targetPages,
+                showQr: pdfPlan.showQr,
+              }),
+            )
+          }
+          onDownloadPdf={() => void downloadPdfDirect()}
+          onPrintPdf={() => pdfIframeRef.current?.contentWindow?.print()}
+          effectiveSlug={effectiveSlug}
+          isSignedIn={Boolean(user)}
+          onRequireAuth={() => setAuthModalOpen(true)}
+          onCredits={(c) => updateCredits(user?.email, c)}
+          onCopyJson={copyJson}
+          copiedJson={copied}
+          onDownloadJson={downloadJson}
+          onCloneVariant={user && user.sites.length > 0 ? cloneSiteVariant : undefined}
+          canUndo={undoStack.length > 0}
+          onUndo={() => handleChatChoice({ id: "u", label: "", action: "undo-version" })}
+          fileInputRef={fileInputRef}
         />
-      </div>
 
-      <div className="af-shell af-create-grid">
-        {externalMountOrigin ? (
-          <section className="af-create-panel" aria-label={lang === "zh" ? "外部独立站代托管模式" : "External standalone site mode"}>
-            <div className="af-panel-top">
-              <p className="af-eyebrow">EXTERNAL MOUNT · PROXY HOSTING</p>
+        <section className="af-preview-panel af-v2-canvas-panel" data-tour="preview">
+          <div className="af-v2-canvas-bar">
+            <div className="af-v2-tabs" role="tablist">
               <button
                 type="button"
-                className="af-reset-link"
+                role="tab"
+                aria-selected={activeTab === "web"}
+                className={`af-v2-tab ${activeTab === "web" ? "active" : ""}`}
+                onClick={() => setActiveTab("web")}
+              >
+                🌐 {lang === "zh" ? "交互网站" : "Interactive Site"}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "pdf"}
+                className={`af-v2-tab ${activeTab === "pdf" ? "active" : ""}`}
                 onClick={() => {
-                  setExternalMountOrigin(null);
-                  setPublishedUrl(null);
-                  setHandle(DEFAULT_HANDLE);
+                  setActiveTab("pdf");
+                  if (!activePlugin) setActivePlugin("pdf");
                 }}
               >
-                <RotateCcw size={12} /> {lang === "zh" ? "新建普通站点" : "New TalkCV site"}
+                📄 {lang === "zh" ? "A4 PDF 简历" : "A4 PDF Résumé"}
               </button>
             </div>
-            <h1>{lang === "zh" ? "外部独立站代托管模式" : "External Standalone Site Mount"}</h1>
-            <p style={{ fontSize: 13.5, lineHeight: 1.65, color: "var(--muted)", margin: "0 0 14px" }}>
-              {lang === "zh"
-                ? `当前站点 /u/${handle} 已通过代理挂载到你的独立部署作品集，右侧实时展示线上原版页面。无需在左侧选皮肤或重新生成，避免误覆盖原版独立站。`
-                : `Your site /u/${handle} proxies your standalone portfolio directly. The right pane shows the real live site so you won't accidentally overwrite it with a template.`}
-            </p>
-            <div
-              style={{
-                padding: "12px 14px",
-                borderRadius: 12,
-                background: "var(--surface-alt)",
-                border: "1px solid var(--line)",
-                fontSize: 12.5,
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                marginBottom: 14,
-              }}
-            >
-              <div>
-                <strong>{lang === "zh" ? "对外访问链接：" : "Public URL:"}</strong>{" "}
-                <code>/u/{handle}</code>
-              </div>
-              <div>
-                <strong>{lang === "zh" ? "挂载源站地址：" : "Upstream origin:"}</strong>{" "}
-                <code>{externalMountOrigin}</code>
-              </div>
-            </div>
-            <p style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--muted)", margin: "0 0 16px" }}>
-              {lang === "zh"
-                ? "✅ 你仍可在顶部与右侧正常使用：访客洞察、约面线索、访问口令锁、禁止搜索引擎收录、分享海报与给原版 PDF 盖 AI 二维码。"
-                : "✅ Visitor insights, recruiter leads, passcode lock, noindex, share poster, and PDF QR stamper all continue to work normally."}
-            </p>
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-              <a
-                href={`/u/${encodeURIComponent(handle)}`}
-                target="_blank"
-                rel="noreferrer"
-                className="af-btn af-btn-primary"
-              >
-                <ExternalLink size={14} />
-                <span>{lang === "zh" ? "新窗口打开原版站" : "Open live site"}</span>
-              </a>
-              <button
-                type="button"
-                className="af-btn af-btn-secondary"
-                onClick={() => {
-                  setExternalMountOrigin(null);
-                  setPublishedUrl(null);
-                  setHandle(DEFAULT_HANDLE);
-                }}
-              >
-                <span>{lang === "zh" ? "切回创建新简历站" : "Create another site"}</span>
-              </button>
-            </div>
-          </section>
-        ) : (
-        <form className="af-create-panel" onSubmit={(e) => { e.preventDefault(); startDraftAction("generate"); }}>
-          <div className="af-panel-top">
-            <p className="af-eyebrow">STEP 1 · GENERATE</p>
-            {hasGenerated && (
-              <button type="button" className="af-reset-link" onClick={resetDraft}>
-                <RotateCcw size={12} /> {lang === "zh" ? "清空草稿" : "Reset draft"}
-              </button>
-            )}
-          </div>
-          <h1>{lang === "zh" ? "把简历变成会说话的网站" : "Turn your resume into a site that talks back"}</h1>
-
-          <div className="af-tour-group" data-tour="upload">
-            <div className="af-field-label">
-              <label htmlFor="studio-resume-text">{lang === "zh" ? "1. 简历内容" : "1. Resume content"}</label>
-              <label className="af-upload-btn">
-                <FileUp size={13} />
-                <span>
-                  {uploadingFile
-                    ? lang === "zh"
-                      ? "解析文件中…"
-                      : "Parsing…"
-                    : lang === "zh"
-                      ? "上传 PDF / Word / 截图图片 / MD"
-                      : "Upload PDF / DOCX / Image / MD"}
-                </span>
-                <input
-                  type="file"
-                  accept=".pdf,.docx,.doc,.md,.txt,.json,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
-                  onChange={onFileUpload}
-                  disabled={uploadingFile}
-                  hidden
-                />
-              </label>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
-              <button
-                type="button"
-                className="af-icon-pill"
-                onClick={() => {
-                  setResumeText(lang === "zh" ? SAMPLE_TRIAL_RESUME_ZH : SAMPLE_TRIAL_RESUME_EN);
-                  setUploadNote(lang === "zh" ? "已填入示例简历，直接点下方按钮即可体验生成！" : "Sample résumé filled — click Generate below to try!");
-                }}
-              >
-                <Sparkles size={12} />
-                <span>{lang === "zh" ? "填入示例简历试玩" : "Try sample résumé"}</span>
-              </button>
-              <button
-                type="button"
-                className="af-icon-pill"
-                onClick={() => {
-                  const scrubbed = resumeText
-                    .replace(/(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)/g, lang === "zh" ? "[已隐藏手机号]" : "[REDACTED-PHONE]")
-                    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "contact@example.com");
-                  setResumeText(scrubbed);
-                  setUploadNote(
-                    lang === "zh"
-                      ? "已在浏览器本地抹除手机号与私人邮箱，不会发送给服务器。"
-                      : "Phone numbers & personal emails scrubbed locally in your browser.",
-                  );
-                }}
-              >
-                <Lock size={12} />
-                <span>{lang === "zh" ? "本地抹除手机号/私人邮箱" : "Scrub phone/email locally"}</span>
-              </button>
-            </div>
-            {uploadNote && (
-              <div className="af-quota-note" style={{ marginBottom: 6 }}>
-                ✓ {uploadNote}
-              </div>
-            )}
-            <textarea
-              id="studio-resume-text" className="af-textarea"
-              style={dragOver ? { borderColor: "var(--accent)", boxShadow: "0 0 0 2px var(--accent-soft)" } : undefined}
-              rows={6}
-              value={resumeText}
-              onChange={(e) => setResumeText(e.target.value)}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                const file = e.dataTransfer.files?.[0];
-                if (file) void processResumeFile(file);
-              }}
-              placeholder={
-                lang === "zh"
-                  ? "可直接拖入 PDF / Word (.docx) / Markdown 简历文件，或把简历全文粘贴在这里…"
-                  : "Drop a PDF / Word (.docx) / Markdown resume here, or paste your resume text…"
-              }
-              required
-            />
-            <div className="af-quota-note" style={{ marginTop: 6 }}>
-              {lang === "zh"
-                ? "🔒 隐私可控：支持禁止搜索引擎收录与访问口令 · 随时一键彻底删除 · 核心渲染引擎 GitHub 开源可审计"
-                : "🔒 Privacy first: Search-engine opt-out & passcode lock · Instant deletion anytime · Open-source rendering engine on GitHub"}
-            </div>
-          </div>
-
-          <div className="af-field-label">
-            <span>
-              <Wand2 size={13} /> {lang === "zh" ? "2. 选择视觉风格（点一下右侧实时换肤）" : "2. Pick a style preset (instant preview)"}
-            </span>
-          </div>
-          <div className="af-preset-row">
-            {STYLE_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className={stylePrompt === preset.prompt ? "active" : ""}
-                onClick={() => {
-                  setStylePrompt(preset.prompt);
-                  setTheme(preset.theme);
-                  setGenerated((prev) => ({
-                    ...prev,
-                    theme: preset.theme,
-                    stylePrompt: preset.prompt,
-                    designTokens: { ...preset.designTokens },
-                    layoutPlan: { ...prev.layoutPlan, ...preset.layoutPlan },
-                  }));
-                }}
-              >
-                {localize(preset.label, lang)}
-              </button>
-            ))}
-          </div>
-          <input
-            type="text"
-            className="af-single-input"
-            value={stylePrompt}
-            onChange={(e) => setStylePrompt(e.target.value)}
-            maxLength={400}
-            placeholder={
-              lang === "zh"
-                ? "可选：补充一句自定义风格或人设要求（如：重点突出高并发指标、黑金画册感…）"
-                : "Optional: add custom style or tone direction…"
-            }
-          />
-
-          <details className="af-advanced-drawer">
-            <summary>
-              <span>
-                ⚙️ {lang === "zh" ? "高级设置（模型 / 基础主题 / 自带 Key）" : "Advanced settings (Model / Theme / BYOK)"}
-              </span>
-              <span style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 500 }}>
-                {genMode === "byok" ? `BYOK · ${genModel}` : genModelId}
-              </span>
-            </summary>
-            <div className="af-advanced-drawer-body">
-              <div className="af-field-label">
-                <span>
-                  <Palette size={13} /> {lang === "zh" ? "基础布局主题" : "Base theme"}
-                </span>
-              </div>
-              <div className="af-preset-row">
-                {THEMES.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    className={theme === t.id ? "active" : ""}
-                    onClick={() => setTheme(t.id)}
-                  >
-                    {localize(t.label, lang)}
-                  </button>
-                ))}
-              </div>
-
-              <div className="af-field-label">
-                <span>
-                  <KeyRound size={13} /> {lang === "zh" ? "简历生成模型" : "Resume generation model"}
-                </span>
-              </div>
-          <div className="af-preset-row">
-            <button
-              type="button"
-              className={genMode === "hosted" ? "active" : ""}
-              onClick={() => setGenMode("hosted")}
-            >
-              {lang === "zh" ? "TalkCV 托管点数" : "TalkCV hosted credits"}
-            </button>
-            <button
-              type="button"
-              className={genMode === "byok" ? "active" : ""}
-              onClick={() => setGenMode("byok")}
-            >
-              {lang === "zh" ? "自带 Key 生成（不限次）" : "BYOK (Unlimited)"}
-            </button>
-          </div>
-
-          {genMode === "hosted" ? (
-            <>
-              <select
-                className="af-select"
-                value={genModelId}
-                onChange={(e) => setGenModelId(e.target.value)}
-                aria-label="Generation model"
-              >
-                {HOSTED_MODELS.filter((m) => m.id !== "auto").map((m) => (
-                  <option key={m.id} value={m.id} disabled={!canUseModel(m.id, currentPlan)}>
-                    {localize(m.label, lang)}{" "}
-                    {m.tier === "free"
-                      ? "· Free"
-                      : isPromoUnlockedModel(m)
-                        ? lang === "zh"
-                          ? "· 🎁 限时免费"
-                          : "· 🎁 Free Promo"
-                        : canUseModel(m.id, currentPlan)
-                          ? `★ ${m.tier.toUpperCase()}`
-                          : `🔒 ${m.tier.toUpperCase()}`}
-                  </option>
-                ))}
-              </select>
-              <div className="af-quota-note">
-                {user ? (
-                  <span>
-                    {user.email} · {balanceLabel}
-                  </span>
-                ) : (
-                  <button type="button" className="af-inline-link" onClick={() => setAuthModalOpen(true)}>
-                    {lang === "zh"
-                      ? "邮箱登录后领取 30 点终身体验点数"
-                      : "Sign in for 30 lifetime credits"}
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="af-preset-row">
-                {BYOK_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={genByokPreset === p.id ? "active" : ""}
-                    onClick={() => {
-                      setGenByokPreset(p.id);
-                      setGenBaseUrl(p.baseUrl);
-                      setGenModel(p.model);
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-              <div className="af-input-grid">
-                <input
-                  type="password"
-                  value={genApiKey}
-                  onChange={(e) => setGenApiKey(e.target.value)}
-                  placeholder="API Key (sk-...)"
-                  autoComplete="off"
-                />
-                <input
-                  type="text"
-                  value={genModel}
-                  onChange={(e) => setGenModel(e.target.value)}
-                  placeholder="Model (e.g. deepseek-chat)"
-                />
-                <input
-                  type="url"
-                  value={genBaseUrl}
-                  onChange={(e) => setGenBaseUrl(e.target.value)}
-                  placeholder="Base URL"
-                />
-                <input
-                  type="url"
-                  value={siteUrl}
-                  onChange={(e) => setSiteUrl(e.target.value)}
-                  placeholder="Site URL"
-                />
-              </div>
-            </>
-          )}
-            </div>
-          </details>
-
-          {error && <div className="af-ai-error">{error}</div>}
-
-          <button type="submit" className="af-btn af-btn-primary af-create-submit" disabled={loading || uploadingFile}>
-            <Sparkles size={16} />
-            <span>
-              {loading
-                ? lang === "zh"
-                  ? "正在解析简历并定制风格…"
-                  : "Generating your TalkCV…"
-                : lang === "zh"
-                  ? "开始生成简历网站"
-                  : "Generate résumé site"} · {creditCostLabel(CREDIT_COST.generate, lang, genMode === "byok")}
-            </span>
-          </button>
-        </form>
-        )}
-
-        <section className="af-preview-panel">
-          <div className="af-preview-bar">
-            <span>
-              {hasGenerated
-                ? lang === "zh"
-                  ? "✅ 已生成你的实时预览（已自动保存草稿）"
-                  : "✅ Live preview ready (auto-saved)"
-                : lang === "zh"
-                  ? "示例实时预览（生成后自动替换）"
-                  : "Sample live preview"}
-            </span>
-            <div className="af-preview-actions">
-              <button type="button" className="af-icon-pill" onClick={openFullscreenPreview}>
-                <ExternalLink size={13} />
-                <span>{lang === "zh" ? "全屏体验" : "Fullscreen"}</span>
-              </button>
-              <button type="button" className="af-icon-pill" onClick={copyJson}>
-                {copied ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copied ? (lang === "zh" ? "已复制" : "Copied") : "JSON"}</span>
-              </button>
-              <button type="button" className="af-icon-pill" onClick={downloadJson}>
-                <Download size={13} />
-                <span>{lang === "zh" ? "下载" : "Download"}</span>
-              </button>
-              <PdfResumeBuilder
-                profile={generated}
-                slug={(publishedUrl ? new URL(publishedUrl).pathname.split("/").pop() : undefined) || normalizeSlug(handle) || undefined}
-                lang={lang}
-                currentPlan={currentPlan}
-                providerMode={genMode}
-                hostedModelId={genModelId}
-                apiKey={genApiKey}
-                baseUrl={genBaseUrl}
-                byokModel={genModel}
-                isSignedIn={Boolean(user)}
-                onRequireAuth={() => setAuthModalOpen(true)}
-                onRequirePricing={() => setPricingOpen(true)}
-                onCredits={(c) => updateCredits(user?.email, c)}
-                triggerLabel={lang === "zh" ? "AI 重排 PDF" : "AI PDF"}
-              />
-            </div>
-          </div>
-
-          <div className="af-publish-box">
-            <div className="af-publish-row" data-tour="publish">
-              <div className="af-handle-input">
-                <span>/u/</span>
-                <input
-                  ref={handleInputRef}
-                  type="text"
-                  value={handle}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setHandle(next);
-                    // A stored public setting belongs to its original handle.
-                    // Omitted settings preserve the target site's privacy on the server.
-                    if (noindex === false) setNoindex(undefined);
-                    if (protectedSite === false) setProtectedSite(undefined);
-                  }}
-                  placeholder="your-name"
-                  aria-label="Custom handle"
-                />
-              </div>
-              <button
-                type="button"
-                className="af-btn af-btn-primary af-publish-btn"
-                disabled={publishing}
-                onClick={() => startDraftAction("publish")}
-              >
-                <Globe size={15} />
-                <span>
-                  {publishing
-                    ? lang === "zh"
-                      ? "发布中…"
-                      : "Publishing…"
-                    : lang === "zh"
-                      ? "发布 / 更新专属链接"
-                      : "Publish / Update Link"}
-                </span>
-              </button>
-            </div>
-
-            <details className="af-advanced-drawer" style={{ margin: "10px 0 6px" }}>
-              <summary>
-                <span>
-                  <Lock size={12} style={{ verticalAlign: "-1px", marginRight: 5 }} />
-                  {lang === "zh" ? "发布与访客 AI 设置（模型 · 口令隐私 · AI 回答边界 · 白标）" : "Publish & Visitor AI settings (Model · Privacy · Brief · White-label)"}
-                </span>
-                <span style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 500 }}>
-                  {chatMode === "byok" ? "BYOK" : chatHostedModelId}
-                </span>
-              </summary>
-              <div className="af-advanced-drawer-body">
-            <div className="af-field-label">
-              <span>
-                <Lock size={13} /> {lang === "zh" ? "配置发布后的访客 AI 对话模型" : "Visitor AI Chat Model (for your live site)"}
-              </span>
-            </div>
-            <div className="af-preset-row">
-              <button
-                type="button"
-                className={chatMode === "hosted" ? "active" : ""}
-                onClick={() => setChatMode("hosted")}
-              >
-                {lang === "zh" ? "TalkCV 托管模型（免费 30 次/天）" : "Hosted Free (30 chats/day)"}
-              </button>
-              <button
-                type="button"
-                className={chatMode === "byok" ? "active" : ""}
-                onClick={() => setChatMode("byok")}
-              >
-                {lang === "zh" ? "绑定自有 API Key（解锁无限对话）" : "Bind Your Key (Unlimited Chat)"}
-              </button>
-            </div>
-
-            {chatMode === "hosted" ? (
-              <select
-                className="af-select"
-                value={chatHostedModelId}
-                onChange={(e) => setChatHostedModelId(e.target.value)}
-                aria-label="Visitor chat hosted model"
-              >
-                {HOSTED_MODELS.map((m) => (
-                  <option key={m.id} value={m.id} disabled={!canUseModel(m.id, currentPlan)}>
-                    {localize(m.label, lang)}{" "}
-                    {m.tier === "free"
-                      ? "· Free"
-                      : isPromoUnlockedModel(m)
-                        ? lang === "zh"
-                          ? "· 🎁 限时免费"
-                          : "· 🎁 Free Promo"
-                        : canUseModel(m.id, currentPlan)
-                          ? `★ ${m.tier.toUpperCase()}`
-                          : `🔒 ${m.tier.toUpperCase()}`}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <div className="af-byok-chat-box">
-                {savedByokMask && !clearByokKey && (
-                  <div className="af-saved-key-row">
-                    <span>
-                      {lang === "zh" ? `已加密绑定 Key：${savedByokMask}` : `Encrypted key saved: ${savedByokMask}`}
-                    </span>
-                    <button
-                      type="button"
-                      className="af-reset-link"
-                      onClick={() => {
-                        setClearByokKey(true);
-                        setSavedByokMask("");
-                      }}
-                    >
-                      <Trash2 size={12} /> {lang === "zh" ? "清除 Key" : "Remove Key"}
-                    </button>
-                  </div>
-                )}
-                <div className="af-input-grid">
-                  <input
-                    type="password"
-                    value={chatByokApiKey}
-                    onChange={(e) => {
-                      setChatByokApiKey(e.target.value);
-                      setClearByokKey(false);
-                    }}
-                    placeholder={savedByokMask ? "留空则保留已存 Key，或输入新 Key 替换" : "Visitor Chat API Key (sk-...)"}
-                    autoComplete="off"
-                  />
-                  <input
-                    type="text"
-                    value={chatByokModel}
-                    onChange={(e) => setChatByokModel(e.target.value)}
-                    placeholder="任意模型名，如 gpt-6.2-sol / deepseek-chat"
-                  />
-                  <input
-                    type="url"
-                    value={chatByokBaseUrl}
-                    onChange={(e) => setChatByokBaseUrl(e.target.value)}
-                    placeholder="Base URL (https://api.openai.com/v1)"
-                  />
-                </div>
-                <p className="af-byok-disclaimer">
-                  {lang === "zh"
-                    ? "安全说明：Key 经 AES-256-GCM 加密存储，解锁无限对话（仍保留单 IP 15次/分防刷）。建议在模型平台为该 Key 设月度消费上限，随时可清除。"
-                    : "Encrypted with AES-256-GCM. Unlocks unlimited visitor chat (15 req/min per-IP abuse guard remains). Set a monthly budget cap on your provider key."}
-                </p>
-              </div>
-            )}
-
-            <div className="af-tour-group" data-tour="privacy">
-              <fieldset className="af-privacy-fields">
-                <legend>{lang === "zh" ? "发布隐私" : "Publishing privacy"}</legend>
-                <label><input type="checkbox" checked={noindex === true} onChange={(e) => setNoindex(e.target.checked)} />
-                  {lang === "zh" ? "禁止搜索引擎收录" : "Exclude from search engines"}</label>
-                <label><input type="checkbox" checked={protectedSite === true} onChange={(e) => { setProtectedSite(e.target.checked); setPasscode(""); }} />
-                  {lang === "zh" ? "访问口令保护" : "Require a passcode"}</label>
-                {protectedSite && <label className="af-field-label">
-                  {savedPasscodeSlug === normalizeSlug(handle) ? (lang === "zh" ? "更换口令（留空保留现有口令）" : "New passcode (leave blank to keep current)") :
-                    (lang === "zh" ? "设置口令（4 到 8 位字母或数字）" : "Set a passcode (4–8 letters or digits)")}
-                  <input type="password" autoComplete="new-password" maxLength={8} value={passcode} onChange={(e) => setPasscode(e.target.value)} />
-                </label>}
-              </fieldset>
-              <details className="af-brief" onToggle={(event) => { setBriefOpen(event.currentTarget.open); setBriefReadError(false); }}>
-                <summary>{lang === "zh" ? "AI 回答边界与求职备忘" : "Private AI brief & answer boundaries"}</summary>
-                <p>{lang === "zh" ? "备忘不展示在个人站。AI 可在访客提问时使用你授权的答案，遇到红线会请对方直接联系你。" :
-                  "The brief stays off your public page. AI may share these answers with visitors and refers restricted topics to you."}</p>
-                {!user ? <button type="button" className="af-icon-pill" onClick={() => setAuthModalOpen(true)}>{lang === "zh" ? "登录后设置" : "Sign in to edit"}</button> :
-                  needsBrief ? <p role="status">{briefReadError ? (lang === "zh" ? "读取失败，请重新打开此面板。" : "Reopen this panel to retry.") :
-                    (lang === "zh" ? "正在读取站点备忘…" : "Loading the site brief…")}</p> :
-                  (Object.keys(BRIEF_LABELS) as (keyof AiBrief)[]).map((field) => {
-                    const props = { maxLength: AI_BRIEF_LIMITS[field], value: aiBrief?.[field] ?? "",
-                      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-                        setBriefDraft({ owner: user.email, slug: existingBrief ? briefSlug : undefined,
-                          values: { ...aiBrief, [field]: e.target.value } }) };
-                    return <label key={field}>{BRIEF_LABELS[field][lang === "zh" ? 0 : 1]}
-                      {field === "notes" || field === "redLines" ? <textarea rows={2} {...props} /> : <input {...props} />}
-                    </label>;
-                  })}
-              </details>
-            </div>
-            <label className="af-whitelabel-row">
-              <input
-                type="checkbox"
-                checked={Boolean(generated.hideBranding)}
-                onChange={(e) => {
-                  if (!user?.isMax) {
-                    setPricingOpen(true);
-                    return;
-                  }
-                  setGenerated((prev) => ({ ...prev, hideBranding: e.target.checked }));
-                  setHasGenerated(true);
-                }}
-              />
-              <span>
-                {lang === "zh"
-                  ? "隐藏底部「由 TalkCV 托管」水印（Max 白标商用专属）"
-                  : "Hide 'Hosted with TalkCV' footer watermark (Max Agency)"}
-              </span>
-              {!user?.isMax && <Lock size={11} />}
-            </label>
-              </div>
-            </details>
-            {publishError && <div className="af-ai-error">{publishError}</div>}
-            {publishedUrl && (
-              <div className="af-published-banner">
-                <div>
-                  <a href={publishedUrl} target="_blank" rel="noreferrer">
-                    🎉 {publishedUrl}
-                    <ExternalLink size={13} />
-                  </a>
-                  {publishedExpires && (
-                    <small className="af-expiry-note">
-                      {lang === "zh" ? `免费托管有效期至 ${publishedExpires}` : `Free hosting until ${publishedExpires}`}
-                    </small>
-                  )}
-                </div>
+            <div className="af-v2-canvas-actions">
+              {activeTab === "pdf" ? (
                 <button
                   type="button"
-                  className="af-icon-pill"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(publishedUrl);
-                    setCopiedUrl(true);
-                    window.setTimeout(() => setCopiedUrl(false), 1800);
-                  }}
+                  className="af-icon-pill af-login-pill"
+                  disabled={pdfRenderBusy}
+                  onClick={() => void downloadPdfDirect()}
                 >
-                  {copiedUrl ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedUrl ? (lang === "zh" ? "已复制" : "Copied") : lang === "zh" ? "复制链接" : "Copy Link"}</span>
+                  <Download size={12} />
+                  <span>{pdfRenderBusy ? (lang === "zh" ? "生成中…" : "Rendering…") : lang === "zh" ? "下载 PDF" : "Download PDF"}</span>
                 </button>
-                {publishedProfile && <SharePoster profile={publishedProfile} slug={new URL(publishedUrl).pathname.split("/").pop()!} lang={lang} />}
-                <PdfQrStamper slug={new URL(publishedUrl).pathname.split("/").pop()!} lang={lang} />
-                <PdfResumeBuilder
-                  profile={publishedProfile ?? generated}
-                  slug={new URL(publishedUrl).pathname.split("/").pop()!}
-                  lang={lang}
-                  currentPlan={currentPlan}
-                  providerMode={genMode}
-                  hostedModelId={genModelId}
-                  apiKey={genApiKey}
-                  baseUrl={genBaseUrl}
-                  byokModel={genModel}
-                  isSignedIn={Boolean(user)}
-                  onRequireAuth={() => setAuthModalOpen(true)}
-                  onRequirePricing={() => setPricingOpen(true)}
-                  onCredits={(c) => updateCredits(user?.email, c)}
-                  triggerLabel={lang === "zh" ? "AI 重排 A4 PDF" : "AI A4 PDF Résumé"}
-                />
-              </div>
-            )}
+              ) : (
+                <button type="button" className="af-icon-pill" onClick={openFullscreenPreview}>
+                  <ExternalLink size={12} />
+                  <span>{lang === "zh" ? "全屏预览" : "Fullscreen"}</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {externalMountOrigin ? (
-            <div style={{ marginTop: 12 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  marginBottom: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                  🌐 {lang === "zh" ? `实时原版预览：/u/${handle}` : `Live standalone preview: /u/${handle}`}
-                </span>
-                <a
-                  href={`/u/${encodeURIComponent(handle)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="af-icon-pill"
-                >
-                  <ExternalLink size={12} />
-                  <span>{lang === "zh" ? "新窗口打开" : "Open in new tab"}</span>
-                </a>
-              </div>
+          {activeTab === "pdf" ? (
+            <PdfPreviewCanvas
+              plan={pdfPlan}
+              slug={effectiveSlug}
+              avatarUrl={generated.basics.avatar || ""}
+              lang={lang}
+              autoFit={pdfAutoFit}
+              onAutoFitScale={(scale) => setPdfPlan((prev) => ({ ...prev, fitScale: scale }))}
+              onPagesChange={setPdfRenderedPages}
+              iframeRef={pdfIframeRef}
+            />
+          ) : externalMountOrigin ? (
+            <div style={{ padding: 14 }}>
               <iframe
                 src={`/u/${encodeURIComponent(handle)}`}
                 title={`/u/${handle}`}
@@ -2122,321 +1890,28 @@ ${jd.slice(0, 3000)}`;
                   width: "100%",
                   height: 760,
                   border: "1px solid var(--line)",
-                  borderRadius: 16,
+                  borderRadius: 14,
+                  background: "#ffffff",
+                }}
+              />
+            </div>
+          ) : generated.renderMode === "custom" && generated.customHtml ? (
+            <div style={{ padding: 14 }}>
+              <iframe
+                srcDoc={generated.customHtml}
+                title="Custom AI Webpage Preview"
+                sandbox="allow-scripts"
+                style={{
+                  width: "100%",
+                  height: 760,
+                  border: "1px solid var(--line)",
+                  borderRadius: 14,
                   background: "#ffffff",
                 }}
               />
             </div>
           ) : (
-          <>
-          <div className="af-edit-toolbar" data-tour="preview">
-            <span className="af-inline-edit-hint">
-              ✏️ {lang === "zh" ? "所见即所得：点击下方任意文字或指标即可直接编辑" : "WYSIWYG: Click any text or metric below to edit inline"}
-            </span>
-            <div style={{ display: "inline-flex", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className={`af-icon-pill ${jdTailorOpen ? "af-login-pill" : ""}`}
-                onClick={() => {
-                  const canAiEdit = Boolean(user?.isPro) || (genMode === "byok" && Boolean(genApiKey.trim()));
-                  if (!canAiEdit) {
-                    setPricingOpen(true);
-                    return;
-                  }
-                  setJdTailorOpen((prev) => !prev);
-                }}
-              >
-                <Target size={13} />
-                <span>
-                  {lang === "zh" ? "按 JD 定制站点" : "Tailor to JD"} · {creditCostLabel(CREDIT_COST.edit, lang, genMode === "byok")}
-                </span>
-              </button>
-              <button
-                type="button"
-                className={`af-icon-pill ${refineOpen ? "af-login-pill" : ""}`}
-                onClick={() => {
-                  const canAiEdit = Boolean(user?.isPro) || (genMode === "byok" && Boolean(genApiKey.trim()));
-                  if (!canAiEdit) {
-                    setPricingOpen(true);
-                    return;
-                  }
-                  setRefineOpen((prev) => !prev);
-                }}
-              >
-                <Sparkles size={13} />
-                <span>
-                  {lang === "zh" ? "AI 实时精修" : "AI Live Refine"} · {creditCostLabel(CREDIT_COST.edit, lang, genMode === "byok")}
-                </span>
-              </button>
-            </div>
-          </div>
-
-          {jdTailorOpen && (
-            <div className="af-jd-tailor-panel">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13 }}>
-                  🎯 {lang === "zh" ? "按目标岗位 JD 一键派生定制简历站（严格不编造数据）" : "Tailor this résumé site to a target JD (strictly grounded)"}
-                </strong>
-                <button type="button" className="af-item-delete-btn" onClick={() => setJdTailorOpen(false)} aria-label="Close">
-                  <X size={12} />
-                </button>
-              </div>
-              <textarea
-                rows={3}
-                className="af-textarea"
-                value={jdTailorText}
-                onChange={(e) => setJdTailorText(e.target.value)}
-                placeholder={lang === "zh" ? "粘贴目标岗位 JD（职位描述 / 任职要求）…" : "Paste target job description here…"}
-              />
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
-                  <span>{lang === "zh" ? "专属短链后缀（可选）" : "Custom link suffix (optional)"}</span>
-                  <input
-                    type="text"
-                    className="af-single-input"
-                    style={{ width: 150, margin: 0, padding: "5px 10px" }}
-                    value={jdTailorSuffix}
-                    onChange={(e) => setJdTailorSuffix(e.target.value)}
-                    placeholder={lang === "zh" ? "如 bytedance" : "e.g. stripe"}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="af-btn af-btn-primary"
-                  disabled={jdTailorLoading || !jdTailorText.trim()}
-                  onClick={() => void tailorSiteForJd()}
-                >
-                  <Target size={13} />
-                  <span>{jdTailorLoading ? (lang === "zh" ? "正在按 JD 定制…" : "Tailoring…") : (lang === "zh" ? "一键定制当前站 →" : "Tailor site now →")}</span>
-                </button>
-              </div>
-              {jdTailorNote && <div className="af-quota-note">✓ {jdTailorNote}</div>}
-              {jdTailorError && <div className="af-ai-error">{jdTailorError}</div>}
-            </div>
-          )}
-
-          <OutreachPanel key={`${user?.email ?? ""}:${lang}`} lang={lang} signedIn={Boolean(user)}
-            profile={hasGenerated ? generated : undefined} onCredits={(credits) => updateCredits(user?.email, credits)} onSignIn={() => setAuthModalOpen(true)}
-            provider={{ providerMode: genMode, hostedModelId: genModelId,
-              ...(genMode === "byok" && { apiKey: genApiKey, baseUrl: genBaseUrl, model: genModel }) }} />
-
-          {refineOpen && (
-            <AiRefinePanel
-              lang={lang}
-              profile={generated}
-              theme={theme}
-              hostedModelId={genModelId}
-              providerMode={genMode}
-              apiKey={genApiKey}
-              baseUrl={genBaseUrl}
-              byokModel={genModel}
-              onCredits={(credits) => updateCredits(user?.email, credits)}
-              onApplyProfile={(nextProfile) => {
-                setGenerated(nextProfile);
-                setHasGenerated(true);
-                if (nextProfile.theme) setTheme(nextProfile.theme);
-              }}
-              onClose={() => setRefineOpen(false)}
-            />
-          )}
-
-          <div style={{ padding: "10px 14px 0" }}>
-            <div className="af-mode-switch" role="tablist" aria-label={lang === "zh" ? "页面渲染模式" : "Page render mode"}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={generated.renderMode !== "custom"}
-                className={`af-mode-btn${generated.renderMode !== "custom" ? " active" : ""}`}
-                onClick={() => setGenerated((prev) => ({ ...prev, renderMode: "structured" }))}
-              >
-                <strong>✨ {lang === "zh" ? "智能排版模式（推荐）" : "Smart Layout Mode"}</strong>
-                <span>{lang === "zh" ? "支持点击改字、深度皮肤与 A4 PDF" : "Click-to-edit, deep skins & A4 PDF"}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={generated.renderMode === "custom"}
-                className={`af-mode-btn${generated.renderMode === "custom" ? " active" : ""}`}
-                onClick={() => setGenerated((prev) => ({ ...prev, renderMode: "custom" }))}
-              >
-                <strong>🎨 {lang === "zh" ? "自由创意网页模式" : "Custom AI Web Mode"}</strong>
-                <span>{lang === "zh" ? "AI 按提示词手写整站（含悬浮 AI 助手）" : "AI crafts bespoke HTML/CSS + AI chat"}</span>
-              </button>
-            </div>
-          </div>
-
-          {generated.renderMode === "custom" ? (
-            <div style={{ padding: "10px 14px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <button
-                  type="button"
-                  className="af-btn af-btn-primary"
-                  disabled={customGenLoading}
-                  onClick={() => void generateCustomWebPage(false)}
-                >
-                  <Wand2 size={14} />
-                  <span>
-                    {customGenLoading
-                      ? lang === "zh"
-                        ? "AI 正在手写整站网页…"
-                        : "Generating bespoke web page…"
-                      : generated.customHtml
-                        ? lang === "zh"
-                          ? `按当前风格重新生成 · ${creditCostLabel(CREDIT_COST.generate, lang, genMode === "byok")}`
-                          : `Regenerate custom page · ${creditCostLabel(CREDIT_COST.generate, lang, genMode === "byok")}`
-                        : lang === "zh"
-                          ? `生成自由创意网页 · ${creditCostLabel(CREDIT_COST.generate, lang, genMode === "byok")}`
-                          : `Generate custom web page · ${creditCostLabel(CREDIT_COST.generate, lang, genMode === "byok")}`}
-                  </span>
-                </button>
-                <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {lang === "zh"
-                    ? "左侧可一键点选 Apple 发布会 / 复古 Win95 / 黑金画册 等内置风格，或输入任意自定义描述"
-                    : "Pick a built-in preset on the left or write any custom creative direction."}
-                </span>
-              </div>
-              {generated.customHtml && (
-                <div style={{ display: "flex", gap: 8 }}>
-                  <input
-                    type="text"
-                    className="af-single-input"
-                    style={{ flex: 1, margin: 0 }}
-                    value={customRefineInput}
-                    onChange={(e) => setCustomRefineInput(e.target.value)}
-                    placeholder={
-                      lang === "zh"
-                        ? "一句话继续微调创意网页（如：把标题再放大、背景改成深蓝星云…）"
-                        : "Refine this custom page (e.g. make hero bolder, add subtle gold dividers…)"
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && customRefineInput.trim() && !customGenLoading) {
-                        e.preventDefault();
-                        void generateCustomWebPage(true);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="af-btn af-btn-secondary"
-                    disabled={customGenLoading || !customRefineInput.trim()}
-                    onClick={() => void generateCustomWebPage(true)}
-                  >
-                    {lang === "zh"
-                      ? `微调 · ${creditCostLabel(CREDIT_COST.edit, lang, genMode === "byok")}`
-                      : `Refine · ${creditCostLabel(CREDIT_COST.edit, lang, genMode === "byok")}`}
-                  </button>
-                </div>
-              )}
-              {customGenError && <div className="af-ai-error">{customGenError}</div>}
-              {generated.customHtml ? (
-                <iframe
-                  title="Custom AI portfolio preview"
-                  sandbox="allow-popups allow-popups-to-escape-sandbox"
-                  srcDoc={generated.customHtml}
-                  style={{
-                    width: "100%",
-                    height: 620,
-                    border: "1px solid var(--line)",
-                    borderRadius: 14,
-                    background: "#ffffff",
-                  }}
-                />
-              ) : (
-                <div
-                  style={{
-                    padding: "44px 20px",
-                    textAlign: "center",
-                    borderRadius: 14,
-                    border: "1.5px dashed var(--line)",
-                    color: "var(--muted)",
-                    fontSize: 13,
-                  }}
-                >
-                  {lang === "zh"
-                    ? "先在左侧选一个内置风格（如 Apple 官网发布会风 / 复古 Win95 / 黑金建筑画册风）或写自定义风格，再点上方「生成自由创意网页」。"
-                    : "Pick a built-in style preset on the left or write your own, then click Generate custom web page."}
-                </div>
-              )}
-            </div>
-          ) : (
-          <>
-          <div className="af-layout-bar" aria-label={lang === "zh" ? "个性化布局与排版" : "Layout & Typography"}>
-            <label>
-              <span>{lang === "zh" ? "首屏骨架" : "Hero"}</span>
-              <select
-                value={generated.layoutPlan?.heroStyle ?? "editorial-split"}
-                onChange={(e) => {
-                  const heroStyle = e.target.value as HeroStyle;
-                  setGenerated((prev) => ({
-                    ...prev,
-                    layoutPlan: { ...prev.layoutPlan, heroStyle },
-                  }));
-                }}
-              >
-                {HERO_STYLE_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>{localize(opt.label, lang)}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>{lang === "zh" ? "项目排布" : "Projects"}</span>
-              <select
-                value={generated.layoutPlan?.projectLayout ?? "card-grid"}
-                onChange={(e) => {
-                  const projectLayout = e.target.value as ProjectLayout;
-                  setGenerated((prev) => ({
-                    ...prev,
-                    layoutPlan: { ...prev.layoutPlan, projectLayout },
-                  }));
-                }}
-              >
-                {PROJECT_LAYOUT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>{localize(opt.label, lang)}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>{lang === "zh" ? "字体气质" : "Font"}</span>
-              <select
-                value={generated.layoutPlan?.fontPair ?? "sans-modern"}
-                onChange={(e) => {
-                  const fontPair = e.target.value as FontPair;
-                  setGenerated((prev) => ({
-                    ...prev,
-                    layoutPlan: { ...prev.layoutPlan, fontPair },
-                  }));
-                }}
-              >
-                {FONT_PAIR_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>{localize(opt.label, lang)}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>{lang === "zh" ? "模块顺序" : "Order"}</span>
-              <select
-                value={(generated.layoutPlan?.sectionOrder ?? ["work", "capabilities", "experience", "contact"]).join(",")}
-                onChange={(e) => {
-                  const sectionOrder = e.target.value.split(",") as SectionId[];
-                  setGenerated((prev) => ({
-                    ...prev,
-                    layoutPlan: { ...prev.layoutPlan, sectionOrder },
-                  }));
-                }}
-              >
-                <option value="work,capabilities,experience,contact">
-                  {lang === "zh" ? "项目优先（工程师/产品）" : "Projects first"}
-                </option>
-                <option value="experience,work,capabilities,contact">
-                  {lang === "zh" ? "教育与履历优先（应届生/行政）" : "Experience & Edu first"}
-                </option>
-                <option value="capabilities,work,experience,contact">
-                  {lang === "zh" ? "核心能力优先（咨询/管理）" : "Capabilities first"}
-                </option>
-              </select>
-            </label>
-          </div>
-
+          <div className="af-v2-web-scroll">
           <div
             className="af-preview-canvas"
             data-theme={theme}
@@ -3005,12 +2480,91 @@ ${jd.slice(0, 3000)}`;
               </button>
             </div>
           </div>
-          </>
-          )}
-          </>
+          </div>
           )}
         </section>
       </div>
+
+      <HostingDrawer
+        open={hostingOpen}
+        onClose={() => setHostingOpen(false)}
+        lang={lang}
+        user={user}
+        currentPlan={currentPlan}
+        onOpenPricing={() => {
+          setHostingOpen(false);
+          setPricingOpen(true);
+        }}
+        handle={handle}
+        onChangeHandle={(next) => {
+          setHandle(next);
+          if (noindex === false) setNoindex(undefined);
+          if (protectedSite === false) setProtectedSite(undefined);
+        }}
+        publishedUrl={publishedUrl}
+        publishedProfile={publishedProfile}
+        publishedExpiresAt={publishedExpires}
+        publishError={publishError}
+        publishing={publishing}
+        onPublish={() => startDraftAction("publish")}
+        selectedSite={selectedSite ?? null}
+        externalMountOrigin={externalMountOrigin}
+        loadingSiteSlug={loadingSiteSlug}
+        onLoadExistingSite={(slug) => void loadExistingSite(slug)}
+        onDeleteSite={(slug) => void deleteSite(slug)}
+        onCloneVariant={cloneSiteVariant}
+        cloneNotice={cloneNotice ?? ""}
+        siteActionError={siteActionError}
+        chatMode={chatMode}
+        onChangeChatMode={setChatMode}
+        chatHostedModelId={chatHostedModelId}
+        onChangeChatHostedModelId={setChatHostedModelId}
+        savedByokMask={savedByokMask}
+        clearByokKey={clearByokKey}
+        onClearByokKey={() => {
+          setClearByokKey(true);
+          setSavedByokMask("");
+        }}
+        chatByokApiKey={chatByokApiKey}
+        onChangeChatByokApiKey={(v) => {
+          setChatByokApiKey(v);
+          setClearByokKey(false);
+        }}
+        chatByokModel={chatByokModel}
+        onChangeChatByokModel={setChatByokModel}
+        chatByokBaseUrl={chatByokBaseUrl}
+        onChangeChatByokBaseUrl={setChatByokBaseUrl}
+        noindex={noindex}
+        onChangeNoindex={setNoindex}
+        protectedSite={protectedSite}
+        passcode={passcode}
+        onChangePasscode={setPasscode}
+        removePasscode={false}
+        onChangeRemovePasscode={(remove) => {
+          if (remove) {
+            setProtectedSite(false);
+            setPasscode("");
+            setSavedPasscodeSlug("");
+          }
+        }}
+        hideBranding={Boolean(generated.hideBranding)}
+        onChangeHideBranding={(v) => {
+          if (!user?.isPro) {
+            setHostingOpen(false);
+            setPricingOpen(true);
+            return;
+          }
+          setGenerated((prev) => ({ ...prev, hideBranding: v }));
+        }}
+        aiBrief={aiBrief ?? {}}
+        onChangeAiBrief={(updater) =>
+          setBriefDraft((prev) => ({
+            owner: user?.email,
+            slug: normalizeSlug(handle),
+            values: updater(prev?.values ?? aiBrief ?? {}),
+          }))
+        }
+      />
 
       <footer className="af-shell af-footer"><SiteLinks lang={lang} /></footer>
 
